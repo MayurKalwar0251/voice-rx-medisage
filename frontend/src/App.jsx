@@ -2,48 +2,48 @@ import { useState, useRef, useEffect } from "react";
 import { createClient, LiveTranscriptionEvents } from "@deepgram/sdk";
 import "./App.css";
 
-// Deepgram API Key - Replace with your key or use environment variable
 const DEEPGRAM_API_KEY = "4357a3f15045cb4c12a2ba6619be40f7cefa0270";
+const BATCH_INTERVAL_MS = 15000; // 15 seconds
 
 function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [transcripts, setTranscripts] = useState([]);
+  const [currentBatchTranscripts, setCurrentBatchTranscripts] = useState([]);
   const [interimTranscript, setInterimTranscript] = useState("");
   const [status, setStatus] = useState("Ready to start");
   const [error, setError] = useState("");
   const [backendStatus, setBackendStatus] = useState("Not connected");
   const [processingStatus, setProcessingStatus] = useState([]);
-  const [aiResponses, setAiResponses] = useState([]);
   const [currentRxJson, setCurrentRxJson] = useState(null);
   const [rxHistory, setRxHistory] = useState([]);
   const [showPatientForm, setShowPatientForm] = useState(true);
   const [patientData, setPatientData] = useState({
     name: "",
     age: "",
-    gender: "",
+    gender: "Male",
     weight: "",
     vitals: [],
   });
-  const [currentAiResponse, setCurrentAiResponse] = useState("");
-  const [finalSummary, setFinalSummary] = useState("");
+  const [batchCount, setBatchCount] = useState(0);
+  const [countdown, setCountdown] = useState(15);
 
   const deepgramRef = useRef(null);
   const connectionRef = useRef(null);
   const backendWsRef = useRef(null);
-  const mediaRecorderRef = useRef(null);
   const audioContextRef = useRef(null);
   const processorRef = useRef(null);
   const streamRef = useRef(null);
+  const batchIntervalRef = useRef(null);
+  const countdownIntervalRef = useRef(null);
+  const pendingTranscriptsRef = useRef([]);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (connectionRef.current) {
-        connectionRef.current.finish();
-      }
-      if (backendWsRef.current) {
-        backendWsRef.current.close();
-      }
+      if (connectionRef.current) connectionRef.current.finish();
+      if (backendWsRef.current) backendWsRef.current.close();
+      if (batchIntervalRef.current) clearInterval(batchIntervalRef.current);
+      if (countdownIntervalRef.current)
+        clearInterval(countdownIntervalRef.current);
     };
   }, []);
 
@@ -63,11 +63,11 @@ function App() {
           const data = JSON.parse(event.data);
           console.log("Backend response:", data);
 
-          if (data.status === "processing") {
+          if (data.status === "patient_data_received") {
             setProcessingStatus((prev) => [
               ...prev,
               {
-                message: data.message,
+                message: "✓ Patient data stored",
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
@@ -79,61 +79,44 @@ function App() {
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
-            setCurrentAiResponse("");
-          } else if (data.status === "ai_streaming" && data.type === "chunk") {
-            // Streaming AI response chunks
-            setCurrentAiResponse(data.accumulated_text);
-          } else if (data.status === "ai_complete") {
-            // AI response complete
-            setAiResponses((prev) => [
+          } else if (
+            data.status === "ai_complete" &&
+            data.type === "rx_update"
+          ) {
+            setCurrentRxJson(data.rx_json);
+            setRxHistory((prev) => [
               ...prev,
               {
-                response: data.full_response,
+                rx_json: data.rx_json,
+                transcript: data.transcript,
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
-            setCurrentAiResponse("");
             setProcessingStatus((prev) => [
               ...prev,
               {
-                message: "✓ AI analysis complete",
+                message: "✓ RX JSON updated",
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
-          } else if (data.status === "final_processing") {
-            setProcessingStatus((prev) => [
-              ...prev,
-              {
-                message: "📊 " + data.message,
-                timestamp: new Date().toLocaleTimeString(),
-              },
-            ]);
-            setFinalSummary("");
-          } else if (data.status === "final_streaming") {
-            // Final summary streaming
-            setFinalSummary(data.accumulated_text);
           } else if (data.status === "complete") {
-            setProcessingStatus((prev) => [
-              ...prev,
-              {
-                message: "✓ Session complete",
-                timestamp: new Date().toLocaleTimeString(),
-              },
-            ]);
-            setStatus("Recording complete - All processing finished");
+            if (data.final_rx_json) {
+              setCurrentRxJson(data.final_rx_json);
+            }
+            setStatus("Recording complete - Prescription generated");
           } else if (data.status === "ai_error") {
             setError(data.error);
           }
         };
 
         ws.onerror = (error) => {
-          console.error("Backend WebSocket error:", error);
+          console.error("Backend error:", error);
           setBackendStatus("Connection error");
           reject(error);
         };
 
         ws.onclose = () => {
-          console.log("Backend WebSocket closed");
+          console.log("Backend closed");
           setBackendStatus("Disconnected");
         };
       } catch (err) {
@@ -142,18 +125,102 @@ function App() {
     });
   };
 
+  const sendBatchToBackend = () => {
+    if (pendingTranscriptsRef.current.length === 0) {
+      console.log("No transcripts to send in this batch");
+      return;
+    }
+
+    // Combine all pending transcripts into one batch
+    const batchText = pendingTranscriptsRef.current
+      .map((t) => t.text)
+      .join(" ");
+
+    console.log(
+      `📦 Sending batch ${batchCount + 1}: ${batchText.substring(0, 100)}...`
+    );
+
+    const batchTranscript = {
+      text: batchText,
+      timestamp: new Date().toLocaleTimeString(),
+      confidence:
+        pendingTranscriptsRef.current.reduce(
+          (sum, t) => sum + (t.confidence || 0),
+          0
+        ) / pendingTranscriptsRef.current.length,
+      batch_number: batchCount + 1,
+      transcript_count: pendingTranscriptsRef.current.length,
+    };
+
+    // Send to backend
+    if (
+      backendWsRef.current &&
+      backendWsRef.current.readyState === WebSocket.OPEN
+    ) {
+      backendWsRef.current.send(
+        JSON.stringify({
+          type: "transcript",
+          data: batchTranscript,
+        })
+      );
+
+      setProcessingStatus((prev) => [
+        ...prev,
+        {
+          message: `📦 Batch ${batchCount + 1} sent (${
+            pendingTranscriptsRef.current.length
+          } transcripts)`,
+          timestamp: new Date().toLocaleTimeString(),
+        },
+      ]);
+    }
+
+    // Update batch count
+    setBatchCount((prev) => prev + 1);
+
+    // Clear pending transcripts
+    pendingTranscriptsRef.current = [];
+
+    // Reset countdown
+    setCountdown(15);
+  };
+
   const startRecording = async () => {
     try {
+      if (!patientData.name || !patientData.age || !patientData.gender) {
+        setError("Please fill in patient name, age, and gender");
+        return;
+      }
+
       setError("");
       setTranscripts([]);
+      setCurrentBatchTranscripts([]);
       setInterimTranscript("");
       setProcessingStatus([]);
+      setRxHistory([]);
+      setCurrentRxJson(null);
+      setBatchCount(0);
+      setCountdown(15);
+      pendingTranscriptsRef.current = [];
       setStatus("Connecting...");
+      setShowPatientForm(false);
 
-      // Connect to backend first
       await connectToBackend();
 
-      // Get microphone access
+      // Send patient data
+      if (
+        backendWsRef.current &&
+        backendWsRef.current.readyState === WebSocket.OPEN
+      ) {
+        backendWsRef.current.send(
+          JSON.stringify({
+            type: "patient_data",
+            data: patientData,
+          })
+        );
+        console.log("→ Sent patient data to backend");
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -165,34 +232,41 @@ function App() {
       });
       streamRef.current = stream;
 
-      // Initialize Deepgram client
       const deepgram = createClient(DEEPGRAM_API_KEY);
       deepgramRef.current = deepgram;
 
-      // Create live transcription connection
       const connection = deepgram.listen.live({
-        model: "nova-2-medical",
-        language: "en",
+        model: "nova-3",
+        language: "hi",
         smart_format: true,
         interim_results: true,
         punctuate: true,
         encoding: "linear16",
         sample_rate: 16000,
         channels: 1,
-        utterances: true,
-        // // Increase these values to make chunks longer (10 seconds)
-        // utterance_end_ms: 10000, // Wait 10 seconds of silence before finalizing
-        // vad_turnoff: 10000, // Voice Activity Detection timeout (10 seconds)
       });
       connectionRef.current = connection;
 
-      // Setup Deepgram event handlers
       connection.on(LiveTranscriptionEvents.Open, () => {
         console.log("✓ Deepgram connection opened");
         setStatus("Recording... Speak now");
         setIsRecording(true);
 
-        // Setup audio processing
+        // Start batch interval timer (send every 15 seconds)
+        batchIntervalRef.current = setInterval(() => {
+          sendBatchToBackend();
+        }, BATCH_INTERVAL_MS);
+
+        // Start countdown timer (visual feedback)
+        countdownIntervalRef.current = setInterval(() => {
+          setCountdown((prev) => {
+            if (prev <= 1) {
+              return 15;
+            }
+            return prev - 1;
+          });
+        }, 1000);
+
         const audioContext = new (window.AudioContext ||
           window.webkitAudioContext)({
           sampleRate: 16000,
@@ -206,15 +280,11 @@ function App() {
         processor.onaudioprocess = (e) => {
           if (connection.getReadyState() === 1) {
             const inputData = e.inputBuffer.getChannelData(0);
-
-            // Convert Float32Array to Int16Array (PCM)
             const pcmData = new Int16Array(inputData.length);
             for (let i = 0; i < inputData.length; i++) {
               const s = Math.max(-1, Math.min(1, inputData[i]));
               pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
             }
-
-            // Send to Deepgram
             connection.send(pcmData.buffer);
           }
         };
@@ -230,62 +300,69 @@ function App() {
           if (data.is_final) {
             console.log("Final transcript:", transcript);
 
-            // Add to transcripts array
             const newTranscript = {
               text: transcript,
               timestamp: new Date().toLocaleTimeString(),
               confidence: data.channel.alternatives[0].confidence,
             };
+
+            // Add to display
             setTranscripts((prev) => [...prev, newTranscript]);
+            setCurrentBatchTranscripts((prev) => [...prev, newTranscript]);
+
+            // Add to pending batch (will be sent in next 15-second interval)
+            pendingTranscriptsRef.current.push(newTranscript);
+
             setInterimTranscript("");
 
-            // Send to backe  nd for processing
-            if (
-              backendWsRef.current &&
-              backendWsRef.current.readyState === WebSocket.OPEN
-            ) {
-              backendWsRef.current.send(
-                JSON.stringify({
-                  type: "transcript",
-                  data: newTranscript,
-                })
-              );
-              console.log("→ Sent to backend:", transcript);
-            }
+            console.log(
+              `✓ Transcript added to batch (${pendingTranscriptsRef.current.length} pending)`
+            );
           } else {
-            // Interim result
             setInterimTranscript(transcript);
           }
         }
       });
 
-      connection.on(LiveTranscriptionEvents.Metadata, (data) => {
-        console.log("Metadata:", data);
-      });
-
       connection.on(LiveTranscriptionEvents.Error, (error) => {
         console.error("Deepgram error:", error);
         setError(`Deepgram error: ${error.message || error}`);
-        setStatus("Error occurred");
       });
 
       connection.on(LiveTranscriptionEvents.Close, () => {
         console.log("Deepgram connection closed");
       });
     } catch (err) {
-      console.error("Error starting recording:", err);
+      console.error("Error:", err);
       setError(`Error: ${err.message}`);
-      setStatus("Error");
       setIsRecording(false);
     }
   };
 
   const stopRecording = () => {
-    setStatus("Stopping...");
+    setStatus("Finalizing...");
     setIsRecording(false);
     setInterimTranscript("");
 
-    // Stop audio processing
+    // Clear intervals
+    if (batchIntervalRef.current) {
+      clearInterval(batchIntervalRef.current);
+      batchIntervalRef.current = null;
+    }
+    if (countdownIntervalRef.current) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+
+    // Send any remaining transcripts
+    if (pendingTranscriptsRef.current.length > 0) {
+      console.log(
+        `📦 Sending final batch with ${pendingTranscriptsRef.current.length} transcripts`
+      );
+      sendBatchToBackend();
+    }
+
+    // Stop audio
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current = null;
@@ -296,39 +373,56 @@ function App() {
       audioContextRef.current = null;
     }
 
-    // Stop microphone
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
 
-    // Close Deepgram connection
     if (connectionRef.current) {
       connectionRef.current.finish();
       connectionRef.current = null;
     }
 
     // Send END signal to backend
-    if (
-      backendWsRef.current &&
-      backendWsRef.current.readyState === WebSocket.OPEN
-    ) {
-      backendWsRef.current.send(JSON.stringify({ type: "end" }));
-      console.log("→ Sent END signal to backend");
-    }
+    setTimeout(() => {
+      if (
+        backendWsRef.current &&
+        backendWsRef.current.readyState === WebSocket.OPEN
+      ) {
+        backendWsRef.current.send(JSON.stringify({ type: "end" }));
+        console.log("→ Sent END signal to backend");
+      }
+    }, 500);
 
-    setStatus("Recording stopped");
+    setStatus("Processing complete");
   };
 
   const clearAll = () => {
     setTranscripts([]);
+    setCurrentBatchTranscripts([]);
     setInterimTranscript("");
     setProcessingStatus([]);
-    setAiResponses([]);
-    setCurrentAiResponse("");
-    setFinalSummary("");
+    setRxHistory([]);
+    setCurrentRxJson(null);
+    setBatchCount(0);
+    setCountdown(15);
+    pendingTranscriptsRef.current = [];
     setError("");
     setStatus("Ready to start");
+    setShowPatientForm(true);
+  };
+
+  const downloadRxJson = () => {
+    if (!currentRxJson) return;
+    const blob = new Blob([JSON.stringify(currentRxJson, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `prescription_${patientData.name}_${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const copyAllText = () => {
@@ -339,97 +433,151 @@ function App() {
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-purple-50 to-pink-50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl shadow-2xl p-8 max-w-6xl w-full">
-        <div className="text-center mb-8">
-          <h1 className="text-5xl font-bold mb-3 bg-gradient-to-r from-indigo-600 to-purple-600 bg-clip-text text-transparent">
-            Real-Time Voice Transcription
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 via-indigo-50 to-purple-50 p-4">
+      <div className="max-w-7xl mx-auto">
+        <div className="text-center mb-8 pt-8">
+          <h1 className="text-5xl font-bold mb-3 bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
+            🏥 Clinical Voice Documentation
           </h1>
           <p className="text-gray-600 text-lg">
-            Industry-standard STT pipeline: Deepgram → Backend → AI Processing
+            Optimized: 15-second batching • Reduced API calls • Real-time
+            transcription
           </p>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-          {/* Status Panel */}
-          <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-2xl p-6 border border-indigo-200">
-            <h3 className="text-lg font-bold text-indigo-900 mb-4">
-              System Status
-            </h3>
-
-            <div className="space-y-3">
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">Recording:</span>
-                <span
-                  className={`font-semibold ${
-                    isRecording ? "text-red-600 animate-pulse" : "text-gray-500"
-                  }`}
-                >
-                  {isRecording ? "● LIVE" : "○ Stopped"}
-                </span>
+        {/* Patient Form */}
+        {showPatientForm && (
+          <div className="bg-white rounded-2xl shadow-xl p-8 mb-6">
+            <h2 className="text-2xl font-bold text-gray-800 mb-6">
+              Patient Information
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-2">
+                  Patient Name *
+                </label>
+                <input
+                  type="text"
+                  value={patientData.name}
+                  onChange={(e) =>
+                    setPatientData({ ...patientData, name: e.target.value })
+                  }
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:border-blue-500 focus:outline-none"
+                  placeholder="Enter patient name"
+                />
               </div>
-
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">Backend:</span>
-                <span
-                  className={`font-semibold ${
-                    backendStatus === "Connected"
-                      ? "text-green-600"
-                      : "text-gray-500"
-                  }`}
-                >
-                  {backendStatus}
-                </span>
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-2">
+                  Age *
+                </label>
+                <input
+                  type="number"
+                  value={patientData.age}
+                  onChange={(e) =>
+                    setPatientData({ ...patientData, age: e.target.value })
+                  }
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:border-blue-500 focus:outline-none"
+                  placeholder="Enter age"
+                />
               </div>
-
-              <div className="pt-3 border-t border-indigo-200">
-                <p className="text-sm text-gray-600 mb-1">Current Status:</p>
-                <p className="text-base font-semibold text-indigo-700">
-                  {status}
-                </p>
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-2">
+                  Gender *
+                </label>
+                <select
+                  value={patientData.gender}
+                  onChange={(e) =>
+                    setPatientData({ ...patientData, gender: e.target.value })
+                  }
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:border-blue-500 focus:outline-none"
+                >
+                  <option>Male</option>
+                  <option>Female</option>
+                  <option>Other</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-2">
+                  Weight (kg)
+                </label>
+                <input
+                  type="number"
+                  value={patientData.weight}
+                  onChange={(e) =>
+                    setPatientData({ ...patientData, weight: e.target.value })
+                  }
+                  className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:border-blue-500 focus:outline-none"
+                  placeholder="Enter weight"
+                />
               </div>
             </div>
           </div>
+        )}
 
-          {/* Stats Panel */}
-          <div className="bg-gradient-to-br from-purple-50 to-pink-50 rounded-2xl p-6 border border-purple-200">
-            <h3 className="text-lg font-bold text-purple-900 mb-4">
-              Statistics
-            </h3>
+        {/* Status Dashboard */}
+        <div className="bg-white rounded-2xl shadow-xl p-6 mb-6">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+            <div>
+              <p className="text-sm text-gray-600">Status</p>
+              <p
+                className={`text-lg font-bold ${
+                  isRecording ? "text-red-600 animate-pulse" : "text-gray-800"
+                }`}
+              >
+                {isRecording ? "● RECORDING" : status}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm text-gray-600">Backend</p>
+              <p
+                className={`text-lg font-bold ${
+                  backendStatus === "Connected"
+                    ? "text-green-600"
+                    : "text-gray-500"
+                }`}
+              >
+                {backendStatus}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm text-gray-600">Transcripts</p>
+              <p className="text-2xl font-bold text-blue-600">
+                {transcripts.length}
+              </p>
+            </div>
+            <div>
+              <p className="text-sm text-gray-600">Batches Sent</p>
+              <p className="text-2xl font-bold text-purple-600">{batchCount}</p>
+            </div>
+            <div>
+              <p className="text-sm text-gray-600">Next Batch In</p>
+              <p className="text-2xl font-bold text-orange-600">
+                {isRecording ? `${countdown}s` : "-"}
+              </p>
+            </div>
+          </div>
 
-            <div className="space-y-3">
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">Transcripts:</span>
-                <span className="text-2xl font-bold text-purple-600">
-                  {transcripts.length}
+          {isRecording && (
+            <div className="mt-4 bg-gradient-to-r from-orange-100 to-yellow-100 rounded-lg p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-orange-800">
+                  📦 Current batch: {pendingTranscriptsRef.current.length}{" "}
+                  transcripts pending
                 </span>
-              </div>
-
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">Total Words:</span>
-                <span className="text-2xl font-bold text-purple-600">
-                  {transcripts.reduce(
-                    (sum, t) => sum + t.text.split(" ").length,
-                    0
-                  )}
-                </span>
-              </div>
-
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">Backend Events:</span>
-                <span className="text-2xl font-bold text-purple-600">
-                  {processingStatus.length}
-                </span>
-              </div>
-
-              <div className="flex justify-between items-center">
-                <span className="text-sm text-gray-700">AI Responses:</span>
-                <span className="text-2xl font-bold text-purple-600">
-                  {aiResponses.length}
+                <div className="flex-1 mx-4">
+                  <div className="h-2 bg-white rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-orange-500 to-yellow-500 transition-all duration-1000"
+                      style={{ width: `${((15 - countdown) / 15) * 100}%` }}
+                    ></div>
+                  </div>
+                </div>
+                <span className="text-xs text-orange-700">
+                  {countdown}s until batch send
                 </span>
               </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Controls */}
@@ -437,7 +585,7 @@ function App() {
           <button
             onClick={startRecording}
             disabled={isRecording}
-            className={`px-8 py-4 rounded-xl font-bold text-white text-lg shadow-lg transition-all transform hover:scale-105 ${
+            className={`px-8 py-4 rounded-xl font-bold text-white text-lg shadow-lg transition-all ${
               isRecording
                 ? "bg-gray-400 cursor-not-allowed"
                 : "bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700"
@@ -449,7 +597,7 @@ function App() {
           <button
             onClick={stopRecording}
             disabled={!isRecording}
-            className={`px-8 py-4 rounded-xl font-bold text-white text-lg shadow-lg transition-all transform hover:scale-105 ${
+            className={`px-8 py-4 rounded-xl font-bold text-white text-lg shadow-lg transition-all ${
               !isRecording
                 ? "bg-gray-400 cursor-not-allowed"
                 : "bg-gradient-to-r from-red-500 to-pink-600 hover:from-red-600 hover:to-pink-700"
@@ -458,17 +606,23 @@ function App() {
             ■ Stop Recording
           </button>
 
-          {transcripts.length > 0 && !isRecording && (
+          {currentRxJson && !isRecording && (
             <>
               <button
-                onClick={copyAllText}
-                className="px-6 py-4 rounded-xl font-bold text-white text-lg bg-gradient-to-r from-blue-500 to-cyan-600 hover:from-blue-600 hover:to-cyan-700 shadow-lg transition-all transform hover:scale-105"
+                onClick={downloadRxJson}
+                className="px-6 py-4 rounded-xl font-bold text-white text-lg bg-gradient-to-r from-blue-500 to-cyan-600 hover:from-blue-600 hover:to-cyan-700 shadow-lg"
               >
-                📋 Copy All
+                💾 Download RX
+              </button>
+              <button
+                onClick={copyAllText}
+                className="px-6 py-4 rounded-xl font-bold text-white text-lg bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 shadow-lg"
+              >
+                📋 Copy Text
               </button>
               <button
                 onClick={clearAll}
-                className="px-6 py-4 rounded-xl font-bold text-white text-lg bg-gradient-to-r from-gray-500 to-slate-600 hover:from-gray-600 hover:to-slate-700 shadow-lg transition-all transform hover:scale-105"
+                className="px-6 py-4 rounded-xl font-bold text-white text-lg bg-gradient-to-r from-gray-500 to-slate-600 hover:from-gray-600 hover:to-slate-700 shadow-lg"
               >
                 🗑️ Clear
               </button>
@@ -476,65 +630,64 @@ function App() {
           )}
         </div>
 
-        {/* Error Display */}
         {error && (
           <div className="bg-red-50 border-2 border-red-200 rounded-xl p-4 mb-6">
             <p className="text-red-700 font-semibold">⚠️ {error}</p>
           </div>
         )}
 
-        {/* Transcripts Display */}
-        {(transcripts.length > 0 || interimTranscript) && (
-          <div className="bg-gradient-to-br from-indigo-50 to-purple-50 border-2 border-indigo-200 rounded-2xl p-6 mb-6 max-h-96 overflow-y-auto">
-            <h3 className="text-xl font-bold text-indigo-900 mb-4">
-              Live Transcription
-            </h3>
-            <div className="space-y-3">
-              {transcripts.map((item, index) => (
-                <div
-                  key={index}
-                  className="bg-white rounded-xl p-4 border-l-4 border-indigo-500 shadow-sm hover:shadow-md transition-shadow"
-                >
-                  <div className="flex justify-between items-start mb-2">
-                    <span className="text-xs font-bold text-indigo-600 bg-indigo-100 px-3 py-1 rounded-full">
-                      #{index + 1}
-                    </span>
-                    <span className="text-xs text-gray-500">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Transcripts */}
+          {(transcripts.length > 0 || interimTranscript) && (
+            <div className="bg-white rounded-2xl shadow-xl p-6 max-h-96 overflow-y-auto">
+              <h3 className="text-xl font-bold text-gray-800 mb-4">
+                📝 Live Transcription
+              </h3>
+              <div className="space-y-3">
+                {transcripts.map((item, index) => (
+                  <div
+                    key={index}
+                    className="bg-blue-50 rounded-lg p-3 border-l-4 border-blue-500"
+                  >
+                    <p className="text-sm text-gray-800">{item.text}</p>
+                    <p className="text-xs text-gray-500 mt-1">
                       {item.timestamp}
-                    </span>
-                  </div>
-                  <p className="text-gray-800 text-lg leading-relaxed">
-                    {item.text}
-                  </p>
-                  {item.confidence && (
-                    <p className="text-xs text-gray-500 mt-2">
-                      Confidence: {(item.confidence * 100).toFixed(1)}%
                     </p>
-                  )}
-                </div>
-              ))}
-
-              {interimTranscript && (
-                <div className="bg-gray-50 rounded-xl p-4 border-l-4 border-gray-300 italic">
-                  <p className="text-gray-500 text-lg">{interimTranscript}</p>
-                  <p className="text-xs text-gray-400 mt-1">Processing...</p>
-                </div>
-              )}
+                  </div>
+                ))}
+                {interimTranscript && (
+                  <div className="bg-gray-100 rounded-lg p-3 border-l-4 border-gray-300 italic">
+                    <p className="text-sm text-gray-600">{interimTranscript}</p>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Backend Processing Status */}
+          {/* RX JSON */}
+          {currentRxJson && (
+            <div className="bg-white rounded-2xl shadow-xl p-6 max-h-96 overflow-y-auto">
+              <h3 className="text-xl font-bold text-gray-800 mb-4">
+                💊 Generated Prescription
+              </h3>
+              <div className="bg-gray-50 rounded-lg p-4 font-mono text-xs overflow-x-auto">
+                <pre>{JSON.stringify(currentRxJson, null, 2)}</pre>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Processing Log */}
         {processingStatus.length > 0 && (
-          <div className="bg-gradient-to-br from-green-50 to-emerald-50 border-2 border-green-200 rounded-2xl p-6 mb-6 max-h-64 overflow-y-auto">
-            <h3 className="text-xl font-bold text-green-900 mb-4">
-              Backend Processing Log
+          <div className="bg-white rounded-2xl shadow-xl p-6 mt-6 max-h-64 overflow-y-auto">
+            <h3 className="text-xl font-bold text-gray-800 mb-4">
+              📊 Processing Log
             </h3>
             <div className="space-y-2">
               {processingStatus.map((item, index) => (
                 <div
                   key={index}
-                  className="flex items-center justify-between bg-white rounded-lg p-3 shadow-sm"
+                  className="flex justify-between bg-gray-50 rounded-lg p-3"
                 >
                   <span className="text-sm text-gray-700">{item.message}</span>
                   <span className="text-xs text-gray-500">
@@ -546,98 +699,43 @@ function App() {
           </div>
         )}
 
-        {/* AI Responses Display */}
-        {(aiResponses.length > 0 || currentAiResponse) && (
-          <div className="bg-gradient-to-br from-blue-50 to-cyan-50 border-2 border-blue-200 rounded-2xl p-6 mb-6 max-h-96 overflow-y-auto">
-            <h3 className="text-xl font-bold text-blue-900 mb-4">
-              🤖 Gemini AI Analysis
-            </h3>
-            <div className="space-y-4">
-              {aiResponses.map((item, index) => (
-                <div
-                  key={index}
-                  className="bg-white rounded-xl p-5 border-l-4 border-blue-500 shadow-md"
-                >
-                  <div className="flex justify-between items-start mb-3">
-                    <span className="text-xs font-bold text-blue-600 bg-blue-100 px-3 py-1 rounded-full">
-                      AI Response #{index + 1}
-                    </span>
-                    <span className="text-xs text-gray-500">
-                      {item.timestamp}
-                    </span>
-                  </div>
-                  <div className="prose prose-sm max-w-none">
-                    <p className="text-gray-800 whitespace-pre-wrap leading-relaxed">
-                      {item.response}
-                    </p>
-                  </div>
-                </div>
-              ))}
-
-              {currentAiResponse && (
-                <div className="bg-blue-50 rounded-xl p-5 border-l-4 border-blue-300 animate-pulse">
-                  <div className="flex items-center mb-3">
-                    <span className="text-xs font-bold text-blue-600 bg-blue-100 px-3 py-1 rounded-full">
-                      Streaming...
-                    </span>
-                  </div>
-                  <div className="prose prose-sm max-w-none">
-                    <p className="text-gray-700 whitespace-pre-wrap leading-relaxed">
-                      {currentAiResponse}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Final Summary Display */}
-        {finalSummary && (
-          <div className="bg-gradient-to-br from-purple-50 to-pink-50 border-2 border-purple-200 rounded-2xl p-6 mb-6">
-            <h3 className="text-xl font-bold text-purple-900 mb-4">
-              📊 Final Summary
-            </h3>
-            <div className="bg-white rounded-xl p-6 shadow-lg">
-              <div className="prose prose-sm max-w-none">
-                <p className="text-gray-800 whitespace-pre-wrap leading-relaxed">
-                  {finalSummary}
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Info Panel */}
-        <div className="bg-gradient-to-br from-amber-50 to-yellow-50 border-2 border-amber-200 rounded-2xl p-6">
-          <h3 className="text-lg font-bold text-amber-900 mb-3">
-            🎯 Architecture Flow
+        {/* Optimization Info */}
+        <div className="bg-gradient-to-r from-green-50 to-emerald-50 border-2 border-green-200 rounded-2xl p-6 mt-6">
+          <h3 className="text-lg font-bold text-green-900 mb-3">
+            ⚡ Optimization Features
           </h3>
-          <div className="space-y-2 text-sm text-amber-800">
-            <p className="flex items-center gap-2">
-              <span className="font-bold">1.</span> Microphone captures audio in
-              real-time
-            </p>
-            <p className="flex items-center gap-2">
-              <span className="font-bold">2.</span> Deepgram STT converts audio
-              → text instantly
-            </p>
-            <p className="flex items-center gap-2">
-              <span className="font-bold">3.</span> Transcripts stream to
-              backend via WebSocket
-            </p>
-            <p className="flex items-center gap-2">
-              <span className="font-bold">4.</span> Backend processes/stores for
-              AI summarization
-            </p>
-          </div>
-          <div className="mt-4 pt-4 border-t border-amber-300">
-            <p className="text-xs text-amber-700">
-              💡 <strong>Pro Tip:</strong> This architecture allows you to
-              easily integrate AI APIs (OpenAI, Claude, etc.) in the backend to
-              summarize, analyze, or process transcripts in real-time or batch
-              mode.
-            </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
+            <div className="bg-white rounded-lg p-4">
+              <p className="font-bold text-green-700 mb-2">
+                🔄 15-Second Batching
+              </p>
+              <p className="text-gray-700">
+                Transcripts are batched every 15 seconds before sending to
+                backend
+              </p>
+            </div>
+            <div className="bg-white rounded-lg p-4">
+              <p className="font-bold text-green-700 mb-2">
+                💰 Reduced API Costs
+              </p>
+              <p className="text-gray-700">
+                {batchCount > 0
+                  ? `${batchCount} batches vs ${
+                      transcripts.length
+                    } individual calls (${Math.round(
+                      (1 - batchCount / Math.max(transcripts.length, 1)) * 100
+                    )}% reduction)`
+                  : "API calls minimized by batching"}
+              </p>
+            </div>
+            <div className="bg-white rounded-lg p-4">
+              <p className="font-bold text-green-700 mb-2">
+                ⏱️ Visual Countdown
+              </p>
+              <p className="text-gray-700">
+                Progress bar shows time until next batch is sent
+              </p>
+            </div>
           </div>
         </div>
       </div>
