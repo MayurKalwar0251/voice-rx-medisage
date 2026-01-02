@@ -4,8 +4,11 @@ import asyncio
 import json
 from deepgram import DeepgramClient, LiveTranscriptionEvents, LiveOptions
 import os
+from dotenv import load_dotenv
 from threading import Thread
 from queue import Queue
+
+load_dotenv()
 
 app = FastAPI()
 
@@ -19,7 +22,7 @@ app.add_middleware(
 )
 
 # Set your Deepgram API key here or in environment variable
-DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "YOUR_API_KEY_HERE")
+DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY")
 
 @app.get("/")
 def read_root():

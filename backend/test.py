@@ -1,7 +1,11 @@
 import requests
 import json
+import os
+from dotenv import load_dotenv
 
-API_KEY = "AIzaSyAUAxn8oturB4WSi0NL6ManQm0yi936GWc"
+load_dotenv()
+
+API_KEY = os.getenv("GEMINI_API_KEY_TEST")
 
 url = (
     "https://generativelanguage.googleapis.com/v1/models/"

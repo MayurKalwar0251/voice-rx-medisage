@@ -5,7 +5,10 @@ import json
 import asyncio
 from datetime import datetime
 import os
+from dotenv import load_dotenv
 import google.generativeai as genai
+
+load_dotenv()
 
 app = FastAPI()
 
@@ -19,7 +22,7 @@ app.add_middleware(
 )
 
 # Configure Gemini API
-GEMINI_API_KEY = "AIzaSyAwTXi4TrOXw8Z5wk9QLhOj27pqE0E51ng"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY_MAIN")
 genai.configure(api_key=GEMINI_API_KEY)
 
 # Initialize Gemini model
